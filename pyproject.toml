@@ -7,6 +7,7 @@ name = "ai-usage-tray"
 version = "0.2.0"
 description = "Linux system-tray monitor for AI coding assistant usage"
 requires-python = ">=3.10"
+dependencies = ["curl_cffi>=0.7"]
 
 [project.scripts]
 ai-usage-tray = "ai_usage_tray.tray_app:main"

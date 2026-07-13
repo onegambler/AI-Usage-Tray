@@ -1,7 +1,8 @@
 import json
 import sqlite3
-import urllib.request
 from datetime import datetime, timezone, timedelta
+
+from curl_cffi import requests as cffi_requests
 
 from ai_usage_tray.config import (
     CODEX_AUTH_JSON,
@@ -44,13 +45,15 @@ class CodexProvider(BaseProvider):
         rate_limit = api_data.get("rate_limit", {})
         usage.plan_type = api_data.get("plan_type", "unknown")
 
-        primary = rate_limit.get("primary_window", {})
+        primary = rate_limit.get("primary_window") or {}
         used_pct = max(0.0, min(100.0, primary.get("used_percent", 0)))
         rem_pct = max(0.0, 100.0 - used_pct)
         reset_at = primary.get("reset_at", 0)
+        window_secs = primary.get("limit_window_seconds", 0)
+        label = self._window_label(window_secs)
         usage.windows.append(
             UsageWindow(
-                label="5-hour rolling",
+                label=label,
                 used_percent=used_pct,
                 remaining_percent=rem_pct,
                 reset_at=reset_at,
@@ -58,22 +61,39 @@ class CodexProvider(BaseProvider):
             )
         )
 
-        secondary = rate_limit.get("secondary_window", {})
-        sec_used = max(0.0, min(100.0, secondary.get("used_percent", 0)))
-        sec_rem = max(0.0, 100.0 - sec_used)
-        sec_reset = secondary.get("reset_at", 0)
-        usage.windows.append(
-            UsageWindow(
-                label="Weekly (7d rolling)",
-                used_percent=sec_used,
-                remaining_percent=sec_rem,
-                reset_at=sec_reset,
-                limit_reached=sec_used >= 100,
+        secondary = rate_limit.get("secondary_window")
+        if secondary:
+            sec_used = max(0.0, min(100.0, secondary.get("used_percent", 0)))
+            sec_rem = max(0.0, 100.0 - sec_used)
+            sec_reset = secondary.get("reset_at", 0)
+            sec_window_secs = secondary.get("limit_window_seconds", 0)
+            sec_label = self._window_label(sec_window_secs)
+            usage.windows.append(
+                UsageWindow(
+                    label=sec_label,
+                    used_percent=sec_used,
+                    remaining_percent=sec_rem,
+                    reset_at=sec_reset,
+                    limit_reached=sec_used >= 100,
+                )
             )
-        )
 
         usage.last_refreshed = datetime.now(timezone.utc).strftime("%H:%M:%S")
         return usage
+
+    @staticmethod
+    def _window_label(seconds: int) -> str:
+        if seconds <= 0:
+            return "Rolling window"
+        hours = seconds / 3600
+        if hours <= 6:
+            return f"{int(hours)}-hour rolling"
+        days = seconds / 86400
+        if days <= 1.5:
+            return "Daily rolling"
+        if days <= 8:
+            return f"{int(round(days))}-day rolling"
+        return f"{int(round(days))}-day rolling"
 
     def _fetch_api(self) -> tuple[dict | None, str | None]:
         if not CODEX_AUTH_JSON.exists():
@@ -93,23 +113,29 @@ class CodexProvider(BaseProvider):
         account_id = tokens.get("account_id")
         headers = {
             "Authorization": f"Bearer {token}",
-            "User-Agent": "CodexCLI/0.138.0",
             "Accept": "application/json",
         }
         if account_id:
             headers["OpenAI-Account-ID"] = account_id
 
-        req = urllib.request.Request(CODEX_USAGE_API_URL, headers=headers)
-
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
-                return data, None
-        except urllib.error.HTTPError as e:
-            body = e.read().decode()[:200]
-            return None, f"API HTTP {e.code}: {body}"
-        except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+            resp = cffi_requests.get(
+                CODEX_USAGE_API_URL,
+                headers=headers,
+                impersonate="chrome",
+                timeout=15,
+            )
+            if resp.status_code == 403:
+                return None, "API blocked (HTTP 403) - Cloudflare challenge"
+            if resp.status_code == 401:
+                return None, "API unauthorized - token may be expired"
+            resp.raise_for_status()
+            data = resp.json()
+            return data, None
+        except cffi_requests.errors.RequestsError as e:
             return None, f"API error: {e}"
+        except json.JSONDecodeError as e:
+            return None, f"API response not JSON: {e}"
 
     def _read_local_db(self) -> dict:
         result = {
